@@ -75,7 +75,7 @@ jobs:
             --inactive-days "${{ inputs.inactive_days || '365' }}"
             --retry
           )
-          ACTIVITY="${{ inputs.activity || 'maintainers' }}"
+          ACTIVITY="${{ inputs.activity || 'all' }}"
           if [[ "$ACTIVITY" == "maintainers" ]]; then
             ARGS+=(--activity-maintainers)
           elif [[ "$ACTIVITY" == "all" ]]; then
