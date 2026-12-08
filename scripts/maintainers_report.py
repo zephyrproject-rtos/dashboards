@@ -4,6 +4,7 @@
 import os
 import sys
 import glob
+import html as html_lib
 import re
 import json
 import time
@@ -233,9 +234,10 @@ class _RateLimiter:
     Tracks GitHub API rate-limit state across requests and handles waiting
     gracefully.
 
-    GitHub has two rate-limit categories that matter here:
+    GitHub has three rate-limit categories that matter here:
       * "core"   — REST endpoints (5 000/hour authenticated, 60/hour anonymous)
       * "search" — Search API   (30/minute authenticated, 10/minute anonymous)
+      * "graphql" — GraphQL API (5 000 points/hour; used for activity lookups)
 
     The class also enforces an inter-request delay on search endpoints to avoid
     triggering the search secondary rate limit.
@@ -274,7 +276,7 @@ class _RateLimiter:
         time.sleep(wait)
 
     # ------------------------------------------------------------------
-    # Called by _gh_get
+    # Called by _gh_graphql
     # ------------------------------------------------------------------
 
     def throttle_search(self):
@@ -294,7 +296,7 @@ class _RateLimiter:
         self._record(headers)
         if is_search:
             self._last_search_ts = time.monotonic()
-        resource = "search" if is_search else "core"
+        resource = headers.get("X-RateLimit-Resource") or "core"
         info = self._buckets.get(resource)
         if info and info["remaining"] <= _QUOTA_WARN_THRESHOLD and info["reset"]:
             if self.retry:
@@ -374,120 +376,269 @@ class _RateLimiter:
         return "\n".join(lines)
 
 
-def _gh_get(path, token, limiter=None, *, max_retries=3):
-    """Make an authenticated GitHub API GET request; return parsed JSON or None.
+def _gh_graphql(query, variables, token, limiter, *, is_search=False, max_retries=4):
+    """POST a GraphQL query; return the parsed response body.
 
-    Returns ``"RATE_LIMITED"`` when the quota is exhausted and ``--retry``
-    is not active (or retries are exceeded).
+    Returns ``"RATE_LIMITED"`` when the quota is exhausted and ``--retry`` is
+    not active (or retries are exceeded), and None when the request failed.
     """
-    url       = f"{_GH_API}{path}"
-    is_search = path.startswith("/search/")
-
-    # Throttle search requests to avoid secondary rate limits
-    if limiter and is_search:
-        limiter.throttle_search()
+    url  = f"{_GH_API}/graphql"
+    body = json.dumps({"query": query, "variables": variables}).encode()
 
     for attempt in range(max_retries):
-        req = urllib.request.Request(url)
-        req.add_header("Accept",               "application/vnd.github+json")
-        req.add_header("X-GitHub-Api-Version", "2022-11-28")
-        if token:
-            req.add_header("Authorization", f"Bearer {token}")
+        last_try = attempt == max_retries - 1
+        if is_search:
+            limiter.throttle_search()
+        req = urllib.request.Request(url, data=body, method="POST")
+        req.add_header("Content-Type",  "application/json")
+        req.add_header("Authorization", f"Bearer {token}")
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode())
-                if limiter:
-                    limiter.after_success(resp.headers, is_search)
-                return data
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                payload = json.loads(resp.read().decode())
+                errors = payload.get("errors") or []
+                # GraphQL reports an exhausted quota with HTTP 200
+                if any(e.get("type") in ("RATE_LIMITED", "RATE_LIMIT") for e in errors):
+                    exc = urllib.error.HTTPError(
+                        url, 429, "rate limited", resp.headers, None)
+                    if limiter.on_rate_limit_error(exc, url) and not last_try:
+                        continue
+                    return "RATE_LIMITED"
+                limiter.after_success(resp.headers, is_search)
+                return payload
         except urllib.error.HTTPError as e:
             if e.code in (403, 429):
-                if limiter:
-                    should_retry = limiter.on_rate_limit_error(e, url)
-                    if should_retry and attempt < max_retries - 1:
-                        continue
+                if limiter.on_rate_limit_error(e, url) and not last_try:
+                    continue
                 return "RATE_LIMITED"
-            if e.code == 404:
-                return None
-            print(f"  [warning] GitHub API {url}: HTTP {e.code}")
-            return None
+            error = f"HTTP {e.code}"
+            if e.code < 500:
+                last_try = True
         except Exception as exc:
-            print(f"  [warning] GitHub API {url}: {exc}")
+            error = str(exc)
+        if last_try:
+            print(f"  [warning] GitHub GraphQL: {error}")
             return None
-    return "RATE_LIMITED"
+        time.sleep(2 ** attempt)
+    return None
 
 
-def _latest_activity(username, token, since_days, limiter=None):
+_COMMIT_QUERY = """
+query($owner: String!, $name: String!, $id: ID!) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { target { ... on Commit {
+      history(first: 1, author: {id: $id}) {
+        nodes { url authoredDate messageHeadline }
+      }
+    } } }
+  }
+}"""
+
+_OPENED_QUERY = """
+query($q: String!) {
+  search(type: ISSUE, first: 1, query: $q) {
+    nodes {
+      ... on PullRequest { __typename number title url createdAt }
+      ... on Issue       { __typename number title url createdAt }
+    }
+  }
+}"""
+
+_REVIEW_QUERY = """
+query($q: String!, $login: String!, $after: String) {
+  search(type: ISSUE, first: 50, after: $after, query: $q) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest {
+      number title updatedAt
+      reviews(last: 1, author: $login,
+              states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) {
+        nodes { url submittedAt }
+      }
+    } }
+  }
+}"""
+
+_COMMENT_QUERY = """
+query($q: String!, $after: String) {
+  search(type: ISSUE, first: 30, after: $after, query: $q) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number title updatedAt
+        comments(last: 100) { nodes { url createdAt author { login } } }
+      }
+      ... on Issue {
+        number title updatedAt
+        comments(last: 100) { nodes { url createdAt author { login } } }
+      }
+    }
+  }
+}"""
+
+# Search pages examined per user when looking for their newest review/comment
+_MAX_ACTIVITY_PAGES = 5
+
+# Interaction kinds, in display order: key -> label
+_ACTIVITY_KINDS = {
+    "commit":  "Commit",
+    "opened":  "Opened PR/issue",
+    "review":  "PR review",
+    "comment": "Comment",
+}
+
+
+class _ActivityError(Exception):
+    """An activity lookup failed, so nothing can be concluded about the user."""
+
+    def __init__(self, message, rate_limited=False):
+        super().__init__(message)
+        self.rate_limited = rate_limited
+
+
+def _activity_query(query, variables, token, limiter, *, is_search=False):
+    """Run a query and return its data; raise _ActivityError unless complete."""
+    payload = _gh_graphql(query, variables, token, limiter, is_search=is_search)
+    if payload == "RATE_LIMITED":
+        raise _ActivityError("rate limited", rate_limited=True)
+    if payload is None:
+        raise _ActivityError("request failed")
+    if payload.get("errors") or not payload.get("data"):
+        errors = payload.get("errors") or [{}]
+        raise _ActivityError(errors[0].get("message", "empty response"))
+    return payload["data"]
+
+
+def _resolve_users(usernames, token, limiter):
+    """Map each username to its GitHub node ID, or None if no such account.
+
+    Users whose lookup failed are absent from the result.
     """
-    Query the zephyrproject-rtos/zephyr repo for a user's most recent activity.
-    Checks: commits authored, PRs opened, PR reviews — all scoped to _GH_REPO.
+    ids = {}
+    names = sorted(usernames)
+    for start in range(0, len(names), 100):
+        chunk = names[start:start + 100]
+        fields = " ".join(
+            f"u{i}: user(login: {json.dumps(n)}) {{ id }}" for i, n in enumerate(chunk)
+        )
+        payload = _gh_graphql(f"query {{ {fields} }}", {}, token, limiter)
+        if payload == "RATE_LIMITED" or not payload:
+            continue
+        data = payload.get("data") or {}
+        # Missing accounts come back as null plus a NOT_FOUND error
+        missing = {
+            e["path"][0] for e in payload.get("errors") or []
+            if e.get("type") == "NOT_FOUND" and e.get("path")
+        }
+        for i, n in enumerate(chunk):
+            if data.get(f"u{i}"):
+                ids[n] = data[f"u{i}"]["id"]
+            elif f"u{i}" in missing:
+                ids[n] = None
+    return ids
+
+
+def _newest_on_threads(query, variables, token, limiter, pick):
+    """Find a user's newest event across threads sorted by last update.
+
+    ``pick(thread)`` returns the user's newest (date, url) on a thread or None.
+    A thread's update time is never older than the events on it, so the search
+    stops once the best event is at least as new as the last thread seen.
+    """
+    best, after = None, None
+    for _ in range(_MAX_ACTIVITY_PAGES):
+        search = _activity_query(
+            query, {**variables, "after": after}, token, limiter, is_search=True,
+        )["search"]
+        threads = [t for t in search["nodes"] if t]
+        for thread in threads:
+            found = pick(thread)
+            if found and (best is None or found[0] > best["date"]):
+                best = {"date": found[0], "url": found[1],
+                        "title": f"#{thread['number']} {thread['title']}"}
+        if not search["pageInfo"]["hasNextPage"] or not threads:
+            break
+        if best and best["date"] >= threads[-1]["updatedAt"]:
+            break
+        after = search["pageInfo"]["endCursor"]
+    return best
+
+
+def _latest_activity(username, user_id, token, since_days, limiter):
+    """
+    Find a user's own most recent interactions with _GH_REPO.
+
+    Dates are those of the user's own commit, PR/issue, review or comment, not
+    the last update of the thread, which anyone (including bots) can bump.
 
     Returns a dict:
-      last_commit   : ISO date string or None
-      last_pr       : ISO date string or None
-      last_review   : ISO date string or None
-      last_activity : latest of the three (ISO) or None
+      events        : kind -> {date, url, title}, for kinds in _ACTIVITY_KINDS
+      last_kind     : kind of the most recent event or None
+      last_activity : ISO date of the most recent event or None
       is_inactive   : True when last_activity is older than since_days (or absent)
+      not_found     : True if the GitHub account does not exist
+      error         : reason the lookup failed, or None; never inactive if set
       rate_limited  : True if we hit an unrecoverable rate limit
     """
     result = {
-        "last_commit":   None,
-        "last_pr":       None,
-        "last_review":   None,
+        "events":        {},
+        "last_kind":     None,
         "last_activity": None,
-        "is_inactive":   True,
+        "is_inactive":   False,
+        "not_found":     user_id is None,
+        "error":         None,
         "rate_limited":  False,
     }
-    cutoff = (
-        datetime.datetime.utcnow() - datetime.timedelta(days=since_days)
-    ).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    # --- most recent commit authored in this repo ---
-    data = _gh_get(
-        f"/repos/{_GH_REPO}/commits?author={username}&per_page=1",
-        token, limiter,
-    )
-    if data == "RATE_LIMITED":
-        result["rate_limited"] = True
+    if user_id is None:
+        result["is_inactive"] = True
         return result
-    if data and isinstance(data, list) and data:
-        result["last_commit"] = (
-            data[0].get("commit", {}).get("author", {}).get("date")
-        )
 
-    # --- most recent PR authored in this repo (search API, repo-scoped) ---
-    data = _gh_get(
-        f"/search/issues"
-        f"?q=author:{username}+repo:{_GH_REPO}+type:pr"
-        f"&sort=updated&order=desc&per_page=1",
-        token, limiter,
-    )
-    if data == "RATE_LIMITED":
-        result["rate_limited"] = True
-        return result
-    if data and isinstance(data, dict) and data.get("items"):
-        result["last_pr"] = data["items"][0].get("updated_at")
+    owner, name = _GH_REPO.split("/")
+    scope  = f"repo:{_GH_REPO}"
+    events = result["events"]
 
-    # --- most recent PR review in this repo (search API, repo-scoped) ---
-    data = _gh_get(
-        f"/search/issues"
-        f"?q=reviewed-by:{username}+repo:{_GH_REPO}+type:pr"
-        f"&sort=updated&order=desc&per_page=1",
-        token, limiter,
-    )
-    if data == "RATE_LIMITED":
-        result["rate_limited"] = True
-        return result
-    if data and isinstance(data, dict) and data.get("items"):
-        result["last_review"] = data["items"][0].get("updated_at")
+    def _review(thread):
+        nodes = thread["reviews"]["nodes"]
+        return (nodes[-1]["submittedAt"], nodes[-1]["url"]) if nodes else None
 
-    # Determine overall latest
-    dates = [
-        d for d in (result["last_commit"], result["last_pr"], result["last_review"])
-        if d
-    ]
-    if dates:
-        result["last_activity"] = max(dates)
-        result["is_inactive"] = result["last_activity"] < cutoff
+    def _comment(thread):
+        own = [(c["createdAt"], c["url"]) for c in thread["comments"]["nodes"]
+               if c["author"] and c["author"]["login"].lower() == username.lower()]
+        return max(own) if own else None
+
+    try:
+        data = _activity_query(
+            _COMMIT_QUERY, {"owner": owner, "name": name, "id": user_id}, token, limiter)
+        for c in data["repository"]["defaultBranchRef"]["target"]["history"]["nodes"]:
+            events["commit"] = {"date": c["authoredDate"], "url": c["url"],
+                                "title": c["messageHeadline"]}
+
+        data = _activity_query(
+            _OPENED_QUERY, {"q": f"{scope} author:{username} sort:created-desc"},
+            token, limiter, is_search=True)
+        for n in data["search"]["nodes"]:
+            events["opened"] = {"date": n["createdAt"], "url": n["url"],
+                                "title": f"#{n['number']} {n['title']}"}
+
+        events["review"] = _newest_on_threads(
+            _REVIEW_QUERY,
+            {"q": f"{scope} is:pr reviewed-by:{username} sort:updated-desc",
+             "login": username},
+            token, limiter, _review)
+        events["comment"] = _newest_on_threads(
+            _COMMENT_QUERY, {"q": f"{scope} commenter:{username} sort:updated-desc"},
+            token, limiter, _comment)
+    except _ActivityError as exc:
+        result["error"] = str(exc)
+        result["rate_limited"] = exc.rate_limited
+
+    result["events"] = events = {k: e for k, e in events.items() if e}
+    if events:
+        result["last_kind"] = max(events, key=lambda k: events[k]["date"])
+        result["last_activity"] = events[result["last_kind"]]["date"]
+    if not result["error"]:
+        cutoff = (
+            datetime.datetime.utcnow() - datetime.timedelta(days=since_days)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        result["is_inactive"] = (result["last_activity"] or "") < cutoff
     return result
 
 
@@ -505,15 +656,22 @@ def fetch_activity(usernames, token, since_days, retry=False, search_delay=1.0):
     activity = {}
     total    = len(usernames)
     stopped_early = False
+    user_ids = _resolve_users(usernames, token, limiter)
 
     for i, user in enumerate(sorted(usernames), 1):
         print(f"  [{i}/{total}] {user}", end="", flush=True)
-        info = _latest_activity(user, token, since_days, limiter)
+        if user not in user_ids:
+            print(" → unknown (account lookup failed)")
+            continue
+        info = _latest_activity(user, user_ids[user], token, since_days, limiter)
         activity[user] = info
         if info["rate_limited"]:
             print(" — unrecoverable rate limit, stopping.")
             stopped_early = True
             break
+        if info["error"]:
+            print(f" → unknown ({info['error']})")
+            continue
         status = "inactive" if info["is_inactive"] else "active"
         last   = info["last_activity"] or "never"
         print(f" → {status} (last: {last})")
@@ -630,7 +788,7 @@ def compute_stats(areas, all_maintainers, all_collaborators, global_covered=None
         "coverage_pct": (len(global_covered) / total_repo_files * 100) if total_repo_files else 0.0,
         # GitHub activity
         "activity": activity or {},
-        "since_days": 365,  # overridden by main() after this call
+        "since_days": 120,  # overridden by main() after this call
     }
 
 
@@ -666,6 +824,160 @@ def check_icon(val):
     return '<span class="check">✓</span>' if val else '<span class="cross">✗</span>'
 
 
+def _activity_section(people, activity, maintainer_areas, collab_areas, since_days):
+    """Render the table of everyone's last interaction, inactive people first."""
+    if not activity:
+        return ""
+    esc   = html_lib.escape
+    today = datetime.datetime.utcnow().date()
+
+    def _area_list(label, names):
+        if not names:
+            return ""
+        links = ", ".join(
+            f'<a href="#area-{re.sub(r"[^a-zA-Z0-9]", "-", n)}">{esc(n)}</a>' for n in names
+        )
+        return f"<div><strong>{label}:</strong> {links}</div>"
+
+    def _event_cell(event):
+        if not event:
+            return '<td data-sort="">&ndash;</td>'
+        return (f'<td data-sort="{event["date"]}" style="white-space:nowrap">'
+                f'<a href="{esc(event["url"])}" target="_blank" rel="noopener" '
+                f'title="{esc(event["title"])}">{event["date"][:10]}</a></td>')
+
+    entries = []
+    counts  = Counter()
+    for person in people:
+        info = activity.get(person)
+        if info is None and person not in maintainer_areas:
+            # Collaborators are not queried with --activity-maintainers
+            if not any(p in activity for p in people if p not in maintainer_areas):
+                continue
+        if info is None or info["error"]:
+            status, badge, order = "unknown", "badge-unknown", 1
+        elif info["is_inactive"]:
+            status, badge, order = "inactive", "badge-inactive", 0
+        else:
+            status, badge, order = "active", "badge-active", 2
+        counts[status] += 1
+
+        m_areas = maintainer_areas.get(person, [])
+        c_areas = collab_areas.get(person, [])
+        roles   = [r for r, a in (("maintainer", m_areas), ("collaborator", c_areas)) if a]
+        events  = info["events"] if info else {}
+        last    = info["last_activity"] if info else None
+
+        if last:
+            event = events[info["last_kind"]]
+            days  = (today - datetime.date.fromisoformat(last[:10])).days
+            last_cells = (
+                f'<td data-sort="{last}"><a href="{esc(event["url"])}" target="_blank" '
+                f'rel="noopener">{_ACTIVITY_KINDS[info["last_kind"]]}: '
+                f'{esc(event["title"])}</a></td>'
+                f'<td class="center" data-sort="{days}" style="white-space:nowrap">'
+                f'{last[:10]}<br><small>{days:,} days ago</small></td>'
+            )
+        else:
+            if status == "unknown":
+                text, sort_days = "No data (lookup failed)", -1
+            elif info["not_found"]:
+                text, sort_days = "GitHub account not found", 999999
+            else:
+                text, sort_days = "No interaction found", 999999
+            last_cells = (f'<td data-sort=""><em>{text}</em></td>'
+                          f'<td class="center" data-sort="{sort_days}">&ndash;</td>')
+
+        row_class = ' class="inactive-row"' if status == "inactive" else ""
+        row = (
+            f'<tr{row_class} data-status="{status}" data-roles="{" ".join(roles)}">'
+            f'<td data-sort="{esc(person.lower())}"><a href="https://github.com/{esc(person)}" '
+            f'target="_blank" rel="noopener"><strong>{esc(person)}</strong></a></td>'
+            f'<td data-sort="{" ".join(roles)}">{"<br>".join(r.title() for r in roles)}</td>'
+            f'<td data-sort="{order}"><span class="badge {badge}">{status.title()}</span></td>'
+            + last_cells
+            + "".join(_event_cell(events.get(k)) for k in _ACTIVITY_KINDS)
+            + f'<td data-sort="{len(m_areas) + len(c_areas)}">'
+              f'{_area_list("Maintains", m_areas)}{_area_list("Collaborates", c_areas)}</td></tr>'
+        )
+        entries.append(((order, last or "", person.lower()), row))
+
+    rows = "\n".join(row for _, row in sorted(entries, key=lambda e: e[0]))
+    headers = ["GitHub Handle", "Role", "Status", "Last Interaction", "When"]
+    headers += [f"Last {label}" for label in _ACTIVITY_KINDS.values()] + ["Areas"]
+    th = "".join(
+        f'<th onclick="sortActivity({i})">{h} &#8597;</th>' for i, h in enumerate(headers)
+    )
+    unknown = f', {counts["unknown"]} unknown' if counts["unknown"] else ""
+    return f"""
+<!-- ACTIVITY -->
+<section id="activity">
+  <h2>&#128337; Last Interaction ({counts["inactive"]} inactive, {counts["active"]} active{unknown})</h2>
+  <p style="margin-bottom:0.75rem;"><em>The most recent commit, opened PR or issue, PR review
+  or comment by each person in {_GH_REPO}. Inactive means none in the last {since_days} days.
+  Activity in other repositories is not counted.</em></p>
+  <div class="controls">
+    <label>Status:</label>
+    <select id="activityStatus" onchange="filterActivity()">
+      <option value="">All</option>
+      <option value="inactive">Inactive</option>
+      <option value="active">Active</option>
+      <option value="unknown">Unknown</option>
+    </select>
+    <label>Role:</label>
+    <select id="activityRole" onchange="filterActivity()">
+      <option value="">All</option>
+      <option value="maintainer">Maintainer</option>
+      <option value="collaborator">Collaborator</option>
+    </select>
+    <label>Search:</label>
+    <input type="text" id="activitySearch" oninput="filterActivity()" placeholder="Handle or area...">
+    <span id="activityCount" style="font-size:0.8rem; color:var(--text-muted); margin-left:auto;"></span>
+  </div>
+  <div class="table-wrapper">
+    <table>
+      <thead><tr>{th}</tr></thead>
+      <tbody id="activityBody">
+{rows}
+      </tbody>
+    </table>
+  </div>
+</section>
+<script>
+function filterActivity() {{
+  const status = document.getElementById('activityStatus').value;
+  const role = document.getElementById('activityRole').value;
+  const search = document.getElementById('activitySearch').value.toLowerCase();
+  const rows = document.querySelectorAll('#activityBody tr');
+  let visible = 0;
+  rows.forEach(row => {{
+    const text = (row.cells[0].textContent + ' ' +
+                  row.cells[row.cells.length - 1].textContent).toLowerCase();
+    const show = (!status || row.dataset.status === status) &&
+                 (!role || row.dataset.roles.split(' ').includes(role)) &&
+                 (!search || text.includes(search));
+    row.style.display = show ? '' : 'none';
+    if (show) visible++;
+  }});
+  document.getElementById('activityCount').textContent =
+    `Showing ${{visible}} of ${{rows.length}} people`;
+}}
+
+function sortActivity(col) {{
+  const tbody = document.getElementById('activityBody');
+  const dir = tbody.dataset.sortCol === String(col) && tbody.dataset.sortDir === '1' ? -1 : 1;
+  tbody.dataset.sortCol = col;
+  tbody.dataset.sortDir = dir;
+  Array.from(tbody.rows).sort((a, b) =>
+    a.cells[col].dataset.sort.localeCompare(
+      b.cells[col].dataset.sort, 'en', {{numeric: true}}) * dir
+  ).forEach(r => tbody.appendChild(r));
+}}
+filterActivity();
+</script>
+"""
+
+
 def generate_html(areas, stats, trend_html=""):
     """Generate the full HTML report."""
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -675,7 +987,7 @@ def generate_html(areas, stats, trend_html=""):
     total_repo_files = stats.get("total_repo_files", 0)
     coverage_pct     = stats.get("coverage_pct", 0.0)
     activity         = stats.get("activity", {})
-    since_days       = stats.get("since_days", 365)
+    since_days       = stats.get("since_days", 120)
 
     # Build per-person area lists
     maintainer_areas = defaultdict(list)
@@ -734,7 +1046,7 @@ def generate_html(areas, stats, trend_html=""):
         if not activity:
             return ""
         info = activity.get(username)
-        if info is None:
+        if info is None or info["error"]:
             return '<td><span class="badge badge-unknown">no data</span></td>'
         last = info.get("last_activity") or ""
         last_short = last[:10] if last else "never"
@@ -768,6 +1080,11 @@ def generate_html(areas, stats, trend_html=""):
           {_activity_cell(person)}
           <td>{m_links or '<em>None</em>'}</td>
         </tr>""")
+
+    activity_html = _activity_section(
+        sorted(set(stats["all_maintainers"]) | set(stats["all_collaborators"])),
+        activity, maintainer_areas, collab_areas, since_days,
+    )
 
     # Worst health areas
     worst_rows = []
@@ -1229,6 +1546,7 @@ def generate_html(areas, stats, trend_html=""):
   <a href="#health">&#10084; Health</a>
   <a href="#areas">&#128196; All Areas</a>
   <a href="#people">&#128101; People</a>
+  {'<a href="#activity">&#128337; Last Interaction</a>' if activity else ''}
   <a href="#worst">&#9888; Needs Attention</a>
   <a href="#top-maintainers">&#127947; Top Maintainers</a>
   <a href="#top-collaborators">&#129309; Top Collaborators</a>
@@ -1663,6 +1981,8 @@ def generate_html(areas, stats, trend_html=""):
   </div>
 </section>
 
+{activity_html}
+
 {trend_html}
 
 </main>
@@ -1860,8 +2180,8 @@ def main():
     parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""),
                         metavar="TOKEN",
                         help="GitHub personal access token (or set GITHUB_TOKEN env var). "
-                             "Without a token requests are limited to 60/hour.")
-    parser.add_argument("--inactive-days", type=int, default=365, metavar="DAYS",
+                             "Required for the activity options.")
+    parser.add_argument("--inactive-days", type=int, default=120, metavar="DAYS",
                         help="Number of days without activity before a contributor is "
                              "considered inactive (default: %(default)s).")
     parser.add_argument("--retry", action="store_true",
@@ -1884,6 +2204,8 @@ def main():
         ),
     )
     args = parser.parse_args()
+    if (args.activity_maintainers or args.activity_all) and not args.token:
+        parser.error("activity queries need a GitHub token (--token or GITHUB_TOKEN)")
 
     output_file = Path(args.output)
 
@@ -1917,9 +2239,6 @@ def main():
         print(f"\nFetching GitHub activity for {len(target_users)} users "
               f"({scope_label}, inactive threshold: {args.inactive_days} days)...")
         print(f"  Repo scope: {_GH_REPO}")
-        if not args.token:
-            print("  WARNING: No GitHub token provided. Unauthenticated requests are "
-                  "limited to 60/hour and may be rate-limited quickly.")
         activity = fetch_activity(
             target_users, args.token, args.inactive_days,
             retry=args.retry,
