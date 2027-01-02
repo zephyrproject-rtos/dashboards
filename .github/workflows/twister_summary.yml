@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: 'Specific twister.yaml workflow run ID in zephyrproject-rtos/zephyr (leave empty for latest successful run)'
+        description: 'Specific twister.yaml workflow run ID in zephyrproject-rtos/zephyr (leave empty for the latest run that passed or failed)'
         required: false
         default: ''
       title:
@@ -56,19 +56,22 @@ jobs:
           if [[ -n "${{ inputs.run_id }}" ]]; then
             RUN_ID="${{ inputs.run_id }}"
           else
+            # The newest run that ran to its end, passed or failed.  gh takes
+            # one --status only, and most runs are cancelled by the next
+            # push, so list the completed ones and pick from those.
             RUN_ID=$(gh run list \
               --repo "${ZEPHYR_REPO}" \
               --branch main \
               --workflow "${WORKFLOW}" \
-              --status success  --status failure \
-              --limit 1 \
+              --status completed \
+              --limit 500 \
               --event push \
-              --json databaseId \
-              --jq '.[0].databaseId')
+              --json databaseId,conclusion \
+              --jq '[.[] | select(.conclusion == "success" or .conclusion == "failure")][0].databaseId // empty')
           fi
 
           if [[ -z "${RUN_ID}" ]]; then
-            echo "Could not find a successful run of ${WORKFLOW} in ${ZEPHYR_REPO}"
+            echo "Could not find a finished run of ${WORKFLOW} in ${ZEPHYR_REPO}"
             exit 1
           fi
 
