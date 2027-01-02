@@ -43,7 +43,22 @@ Usage
         [--output bugs.html] \\
         [--history bugs_history.json] \\
         [--cache bugs_cache.json] \\
+        [--es-issues-index zephyr-bug-issues-1] \\
+        [--es-stats-index zephyr-bug-stats-1] \\
         [--verbose]
+
+Elasticsearch
+-------------
+With ``--es-issues-index`` and/or ``--es-stats-index`` the run is also
+uploaded to Elasticsearch, for the Kibana dashboard that
+``scripts/kibana_bugs_dashboard.py`` creates.  The server and API key are
+read from ``ELASTICSEARCH_SERVER`` and ``ELASTICSEARCH_KEY``.
+
+- issues index: one document per open bug and day.  Runs on the same day
+  replace that day's documents, so every past day keeps its last state.
+  The documents of the most recent run carry ``latest: true``.
+- stats index: one document per run with the summary counts, the same data
+  as the ``--history`` file.
 """
 
 import argparse
@@ -1550,6 +1565,153 @@ def _save_snapshot(path, snapshot, history):
 
 
 # ---------------------------------------------------------------------------
+# Elasticsearch upload
+# ---------------------------------------------------------------------------
+
+# Fields of an analysed issue that are copied to its Elasticsearch document.
+_ES_ISSUE_FIELDS = (
+    "number", "title", "url", "author", "created_at", "updated_at",
+    "age_days", "idle_days", "labels", "issue_type", "areas", "assignees",
+    "comment_count", "milestone", "is_stale", "has_help_wanted",
+    "has_good_first_issue", "has_release_blocker", "categories",
+)
+
+_ES_ISSUE_PROPERTIES = {
+    "@timestamp":           {"type": "date"},
+    "snapshot_date":        {"type": "date", "format": "yyyy-MM-dd"},
+    "latest":               {"type": "boolean"},
+    "repo":                 {"type": "keyword"},
+    "number":               {"type": "integer"},
+    # Searchable as text; the keyword is what a Kibana table can display.
+    "title":                {"type": "text", "fields": {
+        "keyword": {"type": "keyword", "ignore_above": 512},
+    }},
+    "url":                  {"type": "keyword"},
+    "author":               {"type": "keyword"},
+    "created_at":           {"type": "date", "format": "yyyy-MM-dd"},
+    "updated_at":           {"type": "date", "format": "yyyy-MM-dd"},
+    "age_days":             {"type": "integer"},
+    "idle_days":            {"type": "integer"},
+    "labels":               {"type": "keyword"},
+    "issue_type":           {"type": "keyword"},
+    "priority":             {"type": "keyword"},
+    "areas":                {"type": "keyword"},
+    "assignees":            {"type": "keyword"},
+    "comment_count":        {"type": "integer"},
+    "milestone":            {"type": "keyword"},
+    "is_stale":             {"type": "boolean"},
+    "has_help_wanted":      {"type": "boolean"},
+    "has_good_first_issue": {"type": "boolean"},
+    "has_release_blocker":  {"type": "boolean"},
+    "categories":           {"type": "keyword"},
+}
+
+_ES_STATS_PROPERTIES = {
+    "@timestamp": {"type": "date"},
+    "repo":       {"type": "keyword"},
+    "avg_age":    {"type": "float"},
+    "avg_idle":   {"type": "float"},
+    **{
+        key: {"type": "integer"}
+        for key in (
+            "total", "num_release_blocker", "num_high", "num_medium",
+            "num_low", "no_priority", "unassigned", "num_stale", "long_open",
+            "no_comments", "help_wanted", "good_first", "needs_triage",
+        )
+    },
+}
+
+# Counts that depend on the priority of a bug.
+_ES_PRIORITY_STATS = (
+    "num_high", "num_medium", "num_low", "no_priority", "needs_triage",
+)
+
+
+def _es_issue_docs(repo, issues, run_time):
+    """Yield ``(id, document)`` for today's snapshot of every open bug."""
+    day = run_time.strftime("%Y-%m-%d")
+    for issue in issues:
+        doc = {key: issue[key] for key in _ES_ISSUE_FIELDS}
+        doc.update({
+            "@timestamp":    run_time.isoformat(),
+            "snapshot_date": day,
+            "latest":        True,
+            "repo":          repo,
+            # A value instead of null, so that "none" is a bucket in Kibana.
+            "priority":      issue["priority"] or "none",
+        })
+        yield f"{repo.replace('/', '-')}-{day}-{issue['number']}", doc
+
+
+def _es_stats_doc(repo, snapshot):
+    """Return ``(id, document)`` for the summary counts of one run."""
+    doc = {k: v for k, v in snapshot.items() if k not in ("timestamp", "generated")}
+    doc["@timestamp"] = snapshot["timestamp"]
+    doc["repo"] = repo
+    # Runs made after priority moved from labels to the issue field, and
+    # before this script followed, counted every bug as having no priority.
+    # Leave those counts out instead of plotting a drop to zero.
+    if doc.get("total") and doc.get("no_priority") == doc["total"]:
+        for key in _ES_PRIORITY_STATS:
+            doc.pop(key, None)
+    return f"{repo.replace('/', '-')}-{snapshot['timestamp']}", doc
+
+
+def _upload_to_es(args, issues, snapshot, history):
+    """Upload this run to Elasticsearch.  Returns False if that failed."""
+    repo = f"{args.org}/{args.repo}"
+    try:
+        import es_utils
+        es = es_utils.connect()
+
+        if args.es_issues_index:
+            index    = args.es_issues_index
+            run_time = datetime.datetime.now(
+                datetime.timezone.utc).replace(microsecond=0)
+            es_utils.ensure_index(es, index, _ES_ISSUE_PROPERTIES)
+            count = es_utils.bulk_index(
+                es, index, _es_issue_docs(repo, issues, run_time))
+
+            older = [
+                {"term": {"repo": repo}},
+                {"range": {"@timestamp": {"lt": run_time.isoformat()}}},
+            ]
+            # Today's documents that this run did not rewrite belong to bugs
+            # that were closed since an earlier run today.
+            es.delete_by_query(
+                index=index, conflicts="proceed", refresh=True,
+                query={"bool": {"filter": older + [
+                    {"term": {"snapshot_date": run_time.strftime("%Y-%m-%d")}},
+                ]}},
+            )
+            # What is left with the flag is the last state of an earlier day.
+            es.update_by_query(
+                index=index, conflicts="proceed", refresh=True,
+                query={"bool": {"filter": older + [{"term": {"latest": True}}]}},
+                script={"source": "ctx._source.latest = false"},
+            )
+            if args.verbose:
+                print(f"Uploaded {count} bugs to Elasticsearch index {index}",
+                      flush=True)
+
+        if args.es_stats_index:
+            index = args.es_stats_index
+            runs  = [snapshot]
+            if args.es_backfill_history:
+                runs = list(history) + runs
+            es_utils.ensure_index(es, index, _ES_STATS_PROPERTIES)
+            count = es_utils.bulk_index(
+                es, index, (_es_stats_doc(repo, run) for run in runs))
+            if args.verbose:
+                print(f"Uploaded {count} runs to Elasticsearch index {index}",
+                      flush=True)
+    except Exception as exc:
+        print(f"ERROR: Elasticsearch upload failed: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1601,6 +1763,28 @@ def parse_args():
             "Example: --cache bugs_cache.json"
         ),
     )
+    parser.add_argument(
+        "--es-issues-index", default=None, metavar="INDEX",
+        help=(
+            "Upload one document per open bug to this Elasticsearch index.  "
+            "Needs ELASTICSEARCH_SERVER and ELASTICSEARCH_KEY in the "
+            "environment."
+        ),
+    )
+    parser.add_argument(
+        "--es-stats-index", default=None, metavar="INDEX",
+        help=(
+            "Upload the summary counts of this run to this Elasticsearch "
+            "index."
+        ),
+    )
+    parser.add_argument(
+        "--es-backfill-history", action="store_true", default=False,
+        help=(
+            "Also upload every run of the --history file to "
+            "--es-stats-index.  Needed once, to seed a new index."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1642,7 +1826,10 @@ def main():
     issues_list = []
     fetched     = 0
 
-    for issue in gh.search_issues(search_query, sort="created", order="asc"):
+    results     = gh.search_issues(search_query, sort="created", order="asc")
+    errors      = 0
+
+    for issue in results:
         if fetched >= args.max_issues:
             if args.verbose:
                 print(f"Reached --max-issues={args.max_issues} limit.", flush=True)
@@ -1663,6 +1850,9 @@ def main():
             # always take the live value: entries cached while priority was
             # still a label would otherwise keep reporting "none".
             data["priority"] = _parse_priority(issue)
+            # Age moves on even when the issue does not change.
+            data["age_days"]  = _age_days(issue.created_at)
+            data["idle_days"] = _age_days(updated_at or issue.created_at)
             # Backfill any categories that might have been added after
             # this entry was first cached (e.g. a new category key).
             # Re-derive categories from the stored fields.
@@ -1680,8 +1870,10 @@ def main():
                         "data":       data,
                     }
             except GithubException as exc:
+                errors += 1
                 print(f"  Skipping #{issue.number}: {exc}", file=sys.stderr)
             except Exception as exc:
+                errors += 1
                 print(f"  Error on #{issue.number}: {exc}", file=sys.stderr)
 
         fetched += 1
@@ -1744,6 +1936,21 @@ def main():
         _save_snapshot(args.history, snapshot, history)
         if args.verbose:
             print(f"Snapshot appended to {args.history}", flush=True)
+
+    # ---- Upload to Elasticsearch ----
+    if args.es_issues_index or args.es_stats_index:
+        # A partial list would drop the missing bugs from the current state
+        # in Elasticsearch, so only a complete run is uploaded.
+        if errors or len(issues_list) != results.totalCount:
+            print(
+                f"WARNING: Got {len(issues_list)} of {results.totalCount} "
+                "open bugs; skipping the Elasticsearch upload for this run.",
+                file=sys.stderr,
+            )
+        elif not _upload_to_es(args, issues_list, snapshot, history):
+            # Everything else is written by now; fail so that a broken
+            # upload does not go unnoticed.
+            sys.exit(1)
 
 
 def _backfill_categories(data):

@@ -1,4 +1,5 @@
 PyGithub
 PyYAML
+elasticsearch>=8,<9
 requests
 awscli==1.45.11
