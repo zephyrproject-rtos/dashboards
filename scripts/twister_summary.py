@@ -1,16 +1,36 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Nordic Semiconductor ASA
 # SPDX-License-Identifier: Apache-2.0
-"""Generate an HTML summary report from one or more twister.json files."""
+"""Generate an HTML summary report from one or more twister.json files.
+
+Elasticsearch
+-------------
+With ``--es-suites-index`` and/or ``--es-stats-index`` the run is also
+uploaded to Elasticsearch, for the Kibana dashboard that
+``scripts/kibana_twister_dashboard.py`` creates.  The server and API key are
+read from ``ELASTICSEARCH_SERVER`` and ``ELASTICSEARCH_KEY``.
+
+- suites index: one document per test suite, platform and run, without the
+  test cases and logs.  Uploading a run again replaces its documents.  The
+  documents of the newest run carry ``latest: true``.  Documents older than
+  ``--es-keep-days`` are removed.
+- stats index: one document per run with the summary counts.  These are
+  kept.
+
+A run is the GitHub workflow run given with ``--run-id``, or else the
+Zephyr version and start time found in the result files.
+"""
 
 from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
+import re
 import sys
-from collections import defaultdict
-from datetime import datetime
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
 
@@ -1826,6 +1846,396 @@ def _failed_table(suites: list[dict]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Elasticsearch upload
+# ---------------------------------------------------------------------------
+
+# Values of the "insights" field of a suite document, and the finding of
+# _compute_insights() that each one stands for.
+_ES_NAME_INSIGHTS = {       # findings about a test on all of its platforms
+    'bad_filter':      'all_filtered',
+    'never_executed':  'mixed_noexec',
+    'build_only':      'all_notrun',
+    'single_platform': 'low_coverage',
+}
+_ES_SUITE_INSIGHTS = {      # findings about a test on one platform
+    'slow_build':     'slow_build',
+    'slow_execution': 'slow_exec',
+    'flaky':          'flaky',
+    'no_testcases':   'empty_tc',
+}
+_ES_INSIGHTS = (*_ES_NAME_INSIGHTS, *_ES_SUITE_INSIGHTS)
+
+# Test case statuses that count as a failure of the test case.
+_ES_FAILED_CASE_STATUSES = ('failed', 'error', 'blocked')
+
+_ES_RUN_PROPERTIES = {
+    '@timestamp':     {'type': 'date'},
+    'uploaded_at':    {'type': 'date'},
+    'latest':         {'type': 'boolean'},
+    'repo':           {'type': 'keyword'},
+    'run_id':         {'type': 'keyword'},
+    'run_label':      {'type': 'keyword'},
+    'run_url':        {'type': 'keyword'},
+    'zephyr_version': {'type': 'keyword'},
+    'commit':         {'type': 'keyword'},
+    'commit_date':    {'type': 'date'},
+    'subsets':        {'type': 'integer'},
+}
+
+_ES_SUITE_PROPERTIES = {
+    **_ES_RUN_PROPERTIES,
+    'name':             {'type': 'keyword'},
+    'instance':         {'type': 'keyword'},
+    'component':        {'type': 'keyword'},
+    'area':             {'type': 'keyword'},
+    'path':             {'type': 'keyword'},
+    'path_url':         {'type': 'keyword'},
+    'platform':         {'type': 'keyword'},
+    'board':            {'type': 'keyword'},
+    'arch':             {'type': 'keyword'},
+    'toolchain':        {'type': 'keyword'},
+    'runner':           {'type': 'keyword'},
+    'subset':           {'type': 'integer'},
+    'status':           {'type': 'keyword'},
+    'reason':           {'type': 'keyword', 'ignore_above': 512},
+    'runnable':         {'type': 'boolean'},
+    'executed':         {'type': 'boolean'},
+    'retries':          {'type': 'integer'},
+    'pass_pct':         {'type': 'float'},
+    'build_time':       {'type': 'float'},
+    'execution_time':   {'type': 'float'},
+    'total_time':       {'type': 'float'},
+    'testcases':        {'type': 'integer'},
+    'testcases_passed': {'type': 'integer'},
+    'testcases_failed': {'type': 'integer'},
+    'failed_testcases': {'type': 'keyword', 'ignore_above': 512},
+    'insights':         {'type': 'keyword'},
+}
+
+_ES_STATS_PROPERTIES = {
+    **_ES_RUN_PROPERTIES,
+    'pass_rate': {'type': 'float'},
+    **{
+        key: {'type': 'float'}
+        for key in ('build_time', 'execution_time', 'total_time',
+                    'busiest_runner_time', 'est_wall_time')
+    },
+    **{
+        key: {'type': 'integer'}
+        for key in (
+            'suites', 'executed', 'not_run', 'passed', 'failed', 'error',
+            'skipped', 'filtered', 'failures',
+            'testcases', 'testcases_passed', 'testcases_failed',
+            'tests', 'platforms', 'runners',
+            'failing_tests', 'failing_platforms',
+            *_ES_INSIGHTS,
+        )
+    },
+}
+
+
+def _es_date(value) -> datetime | None:
+    """Parse a date of the twister environment, as UTC."""
+    try:
+        date = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if date.tzinfo is None:
+        date = date.replace(tzinfo=timezone.utc)
+    return date.astimezone(timezone.utc)
+
+
+def _es_run(args, env: dict | None, runners: dict) -> dict:
+    """Return the fields that every document of this run carries.
+
+    The run starts when its first runner starts.
+    """
+    env = env or {}
+    starts = [d for d in (_es_date(r.get('run_date')) for r in runners.values())
+              if d]
+    start = min(starts) if starts else datetime.now(timezone.utc)
+    start = start.replace(microsecond=0)
+
+    version = env.get('zephyr_version') or 'unknown'
+    # "git describe" ends in the commit, unless the commit is a tag.
+    found = re.search(r'-g([0-9a-f]{7,40})$', version)
+    commit = found.group(1) if found else None
+    commit_date = _es_date(env.get('commit_date'))
+
+    # Subset "19/30" is one of 30.
+    subsets = [int(r['subset'].split('/')[1]) for r in runners.values()
+               if re.fullmatch(r'\d+/\d+', r.get('subset') or '')]
+
+    run = {
+        '@timestamp':     start.isoformat(),
+        'uploaded_at':    datetime.now(timezone.utc).isoformat(),
+        'repo':           args.repo,
+        'run_id':         args.run_id or f'{version}-{start:%Y%m%dT%H%M%S}',
+        # Sorts by time, and tells the runs apart in a table or on an axis.
+        'run_label':      f'{start:%Y-%m-%d %H:%M} {version}',
+        'zephyr_version': version,
+        'subsets':        max(subsets, default=len(runners)),
+    }
+    if args.run_id:
+        run['run_url'] = (
+            f'https://github.com/{args.repo}/actions/runs/{args.run_id}')
+    if commit:
+        run['commit'] = commit
+    if commit_date:
+        run['commit_date'] = commit_date.isoformat()
+    return run
+
+
+def _es_case_counts(ts: dict) -> tuple[int, int, list[str]]:
+    """Return the test cases of a suite: all, passed, and the failed ones.
+
+    A test case with a status that the report does not know, "filtered" for
+    one, is not counted: the report does not count it either.
+    """
+    cases = [tc for tc in ts.get('testcases') or []
+             if tc.get('status', 'not run') in _CASE_STATUSES]
+    passed = sum(1 for tc in cases if tc.get('status') == 'passed')
+    failed = [tc.get('identifier', '') for tc in cases
+              if tc.get('status') in _ES_FAILED_CASE_STATUSES]
+    return len(cases), passed, failed
+
+
+def _es_insight_tagger(ins: dict):
+    """Return a function that lists the findings a suite is part of.
+
+    It applies the conditions of _compute_insights() to one suite.
+    """
+    by_name: dict[str, list[str]] = defaultdict(list)
+    for tag, finding in _ES_NAME_INSIGHTS.items():
+        for entry in ins[finding]:
+            by_name[entry['name']].append(tag)
+
+    # No finding means no limit: too few suites, or none above it.
+    never = float('inf')
+    build_limit = (ins['bt_mean'] + 2 * ins['bt_sd']
+                   if ins['slow_build'] else never)
+    exec_limit = (ins['et_mean'] + 2 * ins['et_sd']
+                  if ins['slow_exec'] else never)
+
+    def tags(ts: dict) -> list[str]:
+        found = list(by_name.get(ts.get('name', 'unknown'), ()))
+        if float(ts.get('build_time', 0) or 0) > build_limit:
+            found.append('slow_build')
+        if (ts.get('runnable')
+                and float(ts.get('execution_time', 0) or 0) > exec_limit):
+            found.append('slow_execution')
+        if ts.get('retries', 0) > 0:
+            found.append('flaky')
+        if ts.get('status') in _EXECUTED_STATUSES and not ts.get('testcases'):
+            found.append('no_testcases')
+        return found
+
+    return tags
+
+
+def _es_suite_docs(run: dict, testsuites: list[dict], ins: dict,
+                   latest: bool, max_failed_cases: int = 50):
+    """Yield ``(id, document)`` for every suite of the run."""
+    insights = _es_insight_tagger(ins)
+    tree = run.get('commit', 'main')
+    seen: Counter = Counter()
+
+    for ts in testsuites:
+        name     = ts.get('name', 'unknown')
+        platform = ts.get('platform', 'unknown')
+        status   = ts.get('status', 'not run')
+        path     = ts.get('path') or ''
+        runner   = ts.get('_runner', 'unknown')
+        executed = status in _EXECUTED_STATUSES
+        cases, cases_passed, failed_cases = _es_case_counts(ts)
+
+        doc = {
+            **run,
+            'latest':    latest,
+            'name':      name,
+            # One value per suite, for tables that list single suites.
+            'instance':  f'{name} on {platform}',
+            'component': name.split('.')[0],
+            'area':      test_area(ts),
+            'path':      path,
+            'platform':  platform,
+            'board':     platform.split('/')[0],
+            'arch':      ts.get('arch', 'unknown'),
+            'toolchain': ts.get('toolchain', 'unknown'),
+            'runner':    runner,
+            'status':    status,
+            'runnable':  bool(ts.get('runnable')),
+            'executed':  executed,
+            'retries':   ts.get('retries') or 0,
+            'testcases': cases,
+            'testcases_passed': cases_passed,
+            'testcases_failed': len(failed_cases),
+            'insights':  insights(ts),
+        }
+        found = re.fullmatch(r'Subset (\d+)/\d+', runner)
+        if found:
+            doc['subset'] = int(found.group(1))
+        # Only a test inside the Zephyr tree has a page to link to.
+        if path and not path.startswith(('/', '.')):
+            doc['path_url'] = (
+                f'https://github.com/{run["repo"]}/tree/{tree}/{path}')
+        if ts.get('reason'):
+            doc['reason'] = str(ts['reason'])[:500]
+        if failed_cases:
+            doc['failed_testcases'] = failed_cases[:max_failed_cases]
+        # The average of this field over the executed suites is their pass
+        # rate: Kibana cannot divide one count by another.
+        if executed:
+            doc['pass_pct'] = 100.0 if status == 'passed' else 0.0
+        # A time that was not measured is left out, so that it does not
+        # pull the averages towards zero.
+        build = _seconds(ts.get('build_time'))
+        run_time = _seconds(ts.get('execution_time')) if ts.get('runnable') else 0.0
+        if build:
+            doc['build_time'] = build
+        if run_time:
+            doc['execution_time'] = run_time
+        if build or run_time:
+            doc['total_time'] = build + run_time
+
+        # Twister gives the suites on a subset boundary to both subsets, and
+        # nothing forbids two result files with the same subset.
+        key = (runner, name, platform, doc['toolchain'])
+        seen[key] += 1
+        digest = hashlib.sha1(
+            '\n'.join((run['run_id'], *key, str(seen[key]))).encode()
+        ).hexdigest()
+        yield digest, doc
+
+
+def _es_stats_doc(run: dict, testsuites: list[dict], runners: dict,
+                  ins: dict, latest: bool) -> tuple[str, dict]:
+    """Return ``(id, document)`` for the summary counts of the run."""
+    counts = status_counts(testsuites, _SUITE_STATUSES)
+    ran, not_run = run_notrun_counts(testsuites)
+    cases = [_es_case_counts(ts) for ts in testsuites]
+    failing = failed_suites(testsuites)
+    per_runner = runner_stats(testsuites, runners)
+
+    doc = {
+        **run,
+        'latest':    latest,
+        'suites':    len(testsuites),
+        'executed':  ran,
+        'not_run':   not_run,
+        'passed':    counts['passed'],
+        'failed':    counts['failed'],
+        'error':     counts['error'],
+        'skipped':   counts['skipped'],
+        'filtered':  counts['filtered'],
+        'failures':  len(failing),
+        'pass_rate': round(pass_rate(counts), 3),
+        'testcases':        sum(total for total, _, _ in cases),
+        'testcases_passed': sum(passed for _, passed, _ in cases),
+        'testcases_failed': sum(len(failed) for _, _, failed in cases),
+        'tests':     len({ts.get('name') for ts in testsuites}),
+        'platforms': len({ts.get('platform') for ts in testsuites}),
+        'runners':   len(runners),
+        'failing_tests':     len({ts.get('name') for ts in failing}),
+        'failing_platforms': len({ts.get('platform') for ts in failing}),
+        # Machine time in seconds.  The wall time is an estimate: the time of
+        # a runner divided by its parallel jobs.
+        'build_time':     round(sum(build_times(testsuites)), 1),
+        'execution_time': round(sum(exec_times(testsuites)), 1),
+        'total_time':     round(sum(suite_time(ts) for ts in testsuites), 1),
+        'busiest_runner_time': round(
+            max((r['total'] for r in per_runner), default=0.0), 1),
+        'est_wall_time': round(
+            max((r['est_wall'] for r in per_runner), default=0.0), 1),
+        # Tests for the findings about a test, suites for the others.
+        **{tag: len(ins[finding]) for tag, finding in _ES_NAME_INSIGHTS.items()},
+        **{tag: len(ins[finding]) for tag, finding in _ES_SUITE_INSIGHTS.items()},
+    }
+    return run['run_id'], doc
+
+
+def _es_is_latest(es, index: str, run: dict) -> bool:
+    """True unless *index* holds a run that started after this one."""
+    found = es.count(index=index, query={'bool': {
+        'filter':   [{'term': {'repo': run['repo']}},
+                     {'range': {'@timestamp': {'gt': run['@timestamp']}}}],
+        'must_not': [{'term': {'run_id': run['run_id']}}],
+    }})
+    return found['count'] == 0
+
+
+def _es_settle(es, index: str, run: dict, latest: bool) -> None:
+    """Tidy *index* up after the documents of *run* were written."""
+    repo     = {'term': {'repo': run['repo']}}
+    this_run = {'term': {'run_id': run['run_id']}}
+    # Documents of an earlier upload of this run that this one did not
+    # replace: the result files were not the same.
+    es.delete_by_query(
+        index=index, conflicts='proceed', refresh=True,
+        query={'bool': {'filter': [
+            repo, this_run,
+            {'range': {'uploaded_at': {'lt': run['uploaded_at']}}},
+        ]}},
+    )
+    if latest:
+        es.update_by_query(
+            index=index, conflicts='proceed', refresh=True,
+            query={'bool': {'filter':   [repo, {'term': {'latest': True}}],
+                            'must_not': [this_run]}},
+            script={'source': 'ctx._source.latest = false'},
+        )
+
+
+def _upload_to_es(args, env: dict | None, testsuites: list[dict],
+                  runners: dict, ins: dict) -> bool:
+    """Upload this run to Elasticsearch.  Returns False if that failed."""
+    try:
+        import es_utils
+        es = es_utils.connect()
+        run = _es_run(args, env, runners)
+
+        if args.es_suites_index:
+            index = args.es_suites_index
+            es_utils.ensure_index(es, index, _ES_SUITE_PROPERTIES)
+            latest = _es_is_latest(es, index, run)
+            count = es_utils.bulk_index(
+                es, index, _es_suite_docs(run, testsuites, ins, latest))
+            _es_settle(es, index, run, latest)
+            if args.es_keep_days > 0:
+                oldest = (datetime.now(timezone.utc)
+                          - timedelta(days=args.es_keep_days))
+                es.delete_by_query(
+                    index=index, conflicts='proceed', refresh=True,
+                    query={'bool': {
+                        'filter': [
+                            {'term': {'repo': run['repo']}},
+                            {'range': {'@timestamp': {'lt': oldest.isoformat()}}},
+                        ],
+                        # Whatever its age, the newest run stays.
+                        'must_not': [{'term': {'latest': True}}],
+                    }},
+                )
+            print(f"Uploaded {count} suites of run {run['run_id']} to "
+                  f"Elasticsearch index {index}"
+                  f"{'' if latest else ' (not the newest run)'}")
+
+        if args.es_stats_index:
+            index = args.es_stats_index
+            es_utils.ensure_index(es, index, _ES_STATS_PROPERTIES)
+            latest = _es_is_latest(es, index, run)
+            es_utils.bulk_index(
+                es, index,
+                [_es_stats_doc(run, testsuites, runners, ins, latest)])
+            _es_settle(es, index, run, latest)
+            print(f"Uploaded the statistics of run {run['run_id']} to "
+                  f"Elasticsearch index {index}")
+    except Exception as exc:
+        print(f"ERROR: Elasticsearch upload failed: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1854,6 +2264,37 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=300,
         help='Rows to show in each timing table (default: 300)',
+    )
+    parser.add_argument(
+        '--es-suites-index',
+        default=None, metavar='INDEX',
+        help='Upload one document per test suite and platform to this '
+             'Elasticsearch index. Needs ELASTICSEARCH_SERVER and '
+             'ELASTICSEARCH_KEY in the environment.',
+    )
+    parser.add_argument(
+        '--es-stats-index',
+        default=None, metavar='INDEX',
+        help='Upload the summary counts of this run to this Elasticsearch '
+             'index.',
+    )
+    parser.add_argument(
+        '--es-keep-days',
+        type=int, default=90, metavar='DAYS',
+        help='Remove the suite documents of runs older than this from '
+             '--es-suites-index; 0 keeps them all (default: 90)',
+    )
+    parser.add_argument(
+        '--run-id',
+        default=None, metavar='ID',
+        help='GitHub workflow run that produced the result files. Identifies '
+             'the run in Elasticsearch and links to it.',
+    )
+    parser.add_argument(
+        '--repo',
+        default='zephyrproject-rtos/zephyr',
+        help='GitHub repository that was tested, for the links in '
+             'Elasticsearch (default: zephyrproject-rtos/zephyr)',
     )
     return parser.parse_args()
 
@@ -1902,6 +2343,11 @@ def main() -> int:
           f"{suites_notrun} not run, "
           f"{sum(tc_counts.values())} test cases, "
           f"{pct:.1f}% pass rate over executed)")
+
+    # After the report is written: a failed upload does not cost the report.
+    if args.es_suites_index or args.es_stats_index:
+        if not _upload_to_es(args, env, testsuites, runners, ins):
+            return 1
     return 0
 
 
