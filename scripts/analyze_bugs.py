@@ -10,7 +10,7 @@ writes a self-contained HTML dashboard.
 Signals collected per bug
 --------------------------
 - Age (days since opened) and idle time (days since ``updated_at``)
-- Priority derived from labels (critical / high / medium / low / none)
+- Priority taken from the ``Priority`` issue field (high / medium / low / none)
 - Area / subsystem / architecture labels
 - Assignment status (assignee logins)
 - Comment count (engagement proxy; available without extra API calls)
@@ -19,18 +19,17 @@ Signals collected per bug
 
 Categories
 ----------
-- critical         : Priority: critical
-- high             : Priority: high
-- medium           : Priority: medium
-- low              : Priority: low
-- no_priority      : no priority label at all
+- high             : Priority field set to High
+- medium           : Priority field set to Medium
+- low              : Priority field set to Low
+- no_priority      : Priority field not set
 - unassigned       : no assignee
 - stale            : carries Stale label
 - long_open        : open > 365 days
 - no_comments      : zero comments since opening
 - help_wanted      : carries Help Wanted label
 - good_first_issue : carries Good First Issue label
-- needs_triage     : no priority AND no area label
+- needs_triage     : no priority set AND no area label
 
 Usage
 -----
@@ -54,7 +53,6 @@ import html
 import json
 import os
 import pathlib
-import re
 import sys
 import time
 
@@ -91,22 +89,22 @@ CATEGORY_META = {
     CAT_HIGH: {
         "label": "High Priority",
         "color": "#c0392b",
-        "description": "Bugs marked Priority: high.",
+        "description": "Bugs with the Priority field set to High.",
     },
     CAT_MEDIUM: {
         "label": "Medium Priority",
         "color": "#e67e22",
-        "description": "Bugs marked Priority: medium.",
+        "description": "Bugs with the Priority field set to Medium.",
     },
     CAT_LOW: {
         "label": "Low Priority",
         "color": "#f0b429",
-        "description": "Bugs marked Priority: low.",
+        "description": "Bugs with the Priority field set to Low.",
     },
     CAT_NO_PRIORITY: {
         "label": "No Priority",
         "color": "#95a5a6",
-        "description": "No priority label has been set on this bug yet.",
+        "description": "The Priority field has not been set on this bug yet.",
     },
     CAT_UNASSIGNED: {
         "label": "Unassigned",
@@ -148,7 +146,7 @@ CATEGORY_META = {
         "label": "Needs Triage",
         "color": "#f39c12",
         "description": (
-            "No priority label and no area label — has not been triaged yet."
+            "No priority set and no area label — has not been triaged yet."
         ),
     },
 }
@@ -163,11 +161,10 @@ PRIORITY_ORDER = {
 
 LONG_OPEN_DAYS = 365
 
-# Labels (lower-cased) whose prefix identifies the priority.
-# Format used in zephyr: "priority: high", "priority: medium", "priority: low"
-_PRIORITY_RE = re.compile(
-    r"^priority\s*:\s*(high|medium|low)$", re.IGNORECASE
-)
+# Priority is tracked with an organization-level issue field (single select:
+# High / Medium / Low), not with labels.  The REST API returns it in the
+# ``issue_field_values`` list of every issue.
+PRIORITY_FIELD_NAME = "priority"
 
 # Label prefixes that signal an area / subsystem
 _AREA_PREFIXES = (
@@ -200,12 +197,23 @@ def _age_days(dt):
     return (now - dt).days
 
 
-def _parse_priority(label_names):
-    """Return the priority string, or None if no priority label found."""
-    for name in label_names:
-        m = _PRIORITY_RE.match(name.strip())
-        if m:
-            return m.group(1).lower()
+def _parse_priority(issue):
+    """Return the priority ("high" / "medium" / "low") of *issue*, or None.
+
+    The value comes from the ``Priority`` issue field.  PyGitHub has no
+    attribute for issue fields, so it is read from the raw API payload
+    (``_rawData`` rather than ``raw_data`` to avoid one extra request per
+    issue).
+    """
+    for value in issue._rawData.get("issue_field_values") or []:
+        if (value.get("issue_field_name") or "").lower() != PRIORITY_FIELD_NAME:
+            continue
+        option = (value.get("single_select_option") or {}).get("name") or ""
+        priority = option.strip().lower()
+        if priority in PRIORITY_ORDER:
+            return priority
+        print(f"WARNING: #{issue.number}: unknown priority value {option!r}",
+              file=sys.stderr)
     return None
 
 
@@ -250,7 +258,7 @@ def _analyze_issue(issue, verbose=False):
 
     label_names = [lbl.name for lbl in issue.labels]
 
-    priority  = _parse_priority(label_names)
+    priority  = _parse_priority(issue)
     areas     = _parse_areas(label_names)
     assignees = [a.login for a in issue.assignees]
 
@@ -896,7 +904,7 @@ def _assignee_table_html(sorted_assignees):
         '<th title="Total open bugs assigned"># Bugs</th>'
         '<th title="Bugs carrying the Release Blocker label">Rel. Blocker</th>'
         '<th title="High priority bugs">High</th>'
-        '<th title="Bugs with no priority label">No Priority</th>'
+        '<th title="Bugs with no priority set">No Priority</th>'
         '<th title="Bugs carrying the Stale label">Stale</th>'
         '<th title="Bugs open more than 365 days">Long Open</th>'
         '<th>Issues</th>'
@@ -1651,6 +1659,10 @@ def main():
             if args.verbose:
                 print(f"  #{issue.number}: cache hit", flush=True)
             data = cached["data"]
+            # Priority comes with the search result at no extra cost, so
+            # always take the live value: entries cached while priority was
+            # still a label would otherwise keep reporting "none".
+            data["priority"] = _parse_priority(issue)
             # Backfill any categories that might have been added after
             # this entry was first cached (e.g. a new category key).
             # Re-derive categories from the stored fields.
@@ -1684,6 +1696,17 @@ def main():
     if not issues_list:
         print("No bug issues found.  Check your token permissions.", file=sys.stderr)
         sys.exit(1)
+
+    # The Priority field is only visible to organization members; a token
+    # without that access gets an empty issue_field_values list for every
+    # issue, which would silently report all bugs as "No Priority".
+    if not any(i["priority"] for i in issues_list):
+        print(
+            "WARNING: No bug has the Priority field set.  The field is only "
+            "visible to organization members: check that the token can read "
+            "issue fields.",
+            file=sys.stderr,
+        )
 
     # ---- Persist cache ----
     if args.cache:
