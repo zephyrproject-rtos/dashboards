@@ -86,6 +86,9 @@ jobs:
             --dir artifacts/
 
       - name: Merge twister.json files and generate HTML report
+        env:
+          ELASTICSEARCH_KEY: ${{ secrets.ELASTICSEARCH_KEY }}
+          ELASTICSEARCH_SERVER: "https://elasticsearch.zephyrproject.io:443"
         run: |
           mapfile -d '' JSON_FILES < <(find artifacts/ -name 'twister.json' -print0 | sort -z)
 
@@ -96,9 +99,19 @@ jobs:
             exit 1
           fi
 
+          # Feed the Kibana dashboard as well, once the secret is configured.
+          es_args=()
+          if [ -n "${ELASTICSEARCH_KEY}" ]; then
+            es_args=(--es-suites-index zephyr-twister-suites-1 --es-stats-index zephyr-twister-stats-1)
+          else
+            echo "ELASTICSEARCH_KEY is not set, skipping the Elasticsearch upload."
+          fi
+
           python3 scripts/twister_summary.py \
             --output twister_summary.html \
             --title "${{ inputs.title || 'Twister Test Run Summary' }}" \
+            --run-id "${{ steps.resolve-run.outputs.run_id }}" \
+            "${es_args[@]}" \
             "${JSON_FILES[@]}"
 
       - name: Upload HTML report
@@ -109,7 +122,9 @@ jobs:
           path: twister_summary.html
 
       - name: Publish to AWS S3
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        # Also after a failed report step: it fails when only the upload to
+        # Elasticsearch failed, and the report is written by then.
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         env:
           AWS_ACCESS_KEY_ID: ${{ vars.AWS_TESTING_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_TESTING_SECRET_ACCESS_KEY }}
