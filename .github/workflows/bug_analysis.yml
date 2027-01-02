@@ -33,7 +33,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python3 -m pip install --user PyGithub awscli==1.45.11
+          python3 -m pip install --user PyGithub 'elasticsearch>=8,<9' awscli==1.45.11
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Restore cache and history from S3
@@ -53,12 +53,23 @@ jobs:
       - name: Run bug analysis
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ELASTICSEARCH_KEY: ${{ secrets.ELASTICSEARCH_KEY }}
+          ELASTICSEARCH_SERVER: "https://elasticsearch.zephyrproject.io:443"
         run: |
+          # Feed the Kibana dashboard as well, once the secret is configured.
+          es_args=()
+          if [ -n "${ELASTICSEARCH_KEY}" ]; then
+            es_args=(--es-issues-index zephyr-bug-issues-1 --es-stats-index zephyr-bug-stats-1)
+          else
+            echo "ELASTICSEARCH_KEY is not set, skipping the Elasticsearch upload."
+          fi
+
           python3 scripts/analyze_bugs.py \
             --output bugs.html \
             --history bugs_history.json \
             --cache bugs_cache.json \
             --max-issues "${{ inputs.max_issues || '5000' }}" \
+            "${es_args[@]}" \
             --verbose
 
       - name: Upload HTML report
@@ -85,7 +96,9 @@ jobs:
           if-no-files-found: ignore
 
       - name: Publish to AWS S3
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        # Also after a failed analysis step: it fails when only the upload to
+        # Elasticsearch failed, and the report is written by then.
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         env:
           AWS_ACCESS_KEY_ID: ${{ vars.AWS_TESTING_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_TESTING_SECRET_ACCESS_KEY }}
